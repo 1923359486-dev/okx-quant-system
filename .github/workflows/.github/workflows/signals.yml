@@ -1,0 +1,31 @@
+name: OKX BTC-ETH 15m Signal Monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "2,17,32,47 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  signals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run signal monitor
+        env:
+          REFERENCE_EQUITY_USDT: "500"
+        run: python signal_monitor.py
+      - name: Save signal report
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-signal-report-${{ github.run_number }}
+          path: reports/*.json
+          retention-days: 14
