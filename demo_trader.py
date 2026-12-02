@@ -3,17 +3,15 @@
 # -*- coding: utf-8 -*-
 
 """
-OKX Demo Trading System - Phase 1
+OKX Multi-Timeframe Confluence System
+Phase 2: BTC/ETH 5-timeframe analysis.
 
-SIMULATED ACCOUNT ONLY.
-READ-ONLY PREFLIGHT.
-
-This script:
-- Reads BTC/ETH 15m market candles.
-- Reads OKX account configuration and balance.
-- Checks cross margin, hedge mode and leverage.
-- NEVER places, amends or cancels orders.
-- NEVER changes account settings.
+DEMO ACCOUNT PREFLIGHT + MARKET ANALYSIS ONLY.
+READ ONLY.
+NO ORDER PLACEMENT.
+NO ORDER AMENDMENT.
+NO ORDER CANCELLATION.
+NO ACCOUNT SETTING CHANGES.
 """
 
 import os
@@ -22,6 +20,7 @@ import json
 import hmac
 import base64
 import hashlib
+
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -29,12 +28,11 @@ from urllib.error import HTTPError, URLError
 
 
 # ============================================================
-# 1. SYSTEM CONFIGURATION
+# 1. CONFIGURATION
 # ============================================================
 
 BASE_URL = "https://www.okx.com"
 
-# Force simulated trading header on every request.
 SIMULATED_TRADING = "1"
 
 SYMBOLS = [
@@ -42,9 +40,16 @@ SYMBOLS = [
     "ETH-USDT-SWAP",
 ]
 
-BAR = "15m"
+TIMEFRAMES = [
+    "1W",
+    "1D",
+    "4H",
+    "1H",
+    "15m",
+]
 
-# User-approved risk parameters.
+CANDLE_LIMIT = "100"
+
 REFERENCE_EQUITY = 70000.0
 RISK_FRACTION = 0.001
 MAX_NOTIONAL_USDT = 3500.0
@@ -54,20 +59,17 @@ EXPECTED_LEVERAGE = "10"
 EXPECTED_MARGIN_MODE = "cross"
 EXPECTED_POSITION_MODE = "long_short_mode"
 
-TIMEOUT = 20
-
-
-# ============================================================
-# 2. API CREDENTIALS
-# ============================================================
-
 API_KEY = os.getenv("OKX_DEMO_API_KEY", "").strip()
 API_SECRET = os.getenv("OKX_DEMO_SECRET", "").strip()
-API_PASSPHRASE = os.getenv("OKX_DEMO_PASSPHRASE", "").strip()
+API_PASSPHRASE = os.getenv(
+    "OKX_DEMO_PASSPHRASE", ""
+).strip()
+
+TIMEOUT = 25
 
 
 # ============================================================
-# 3. BASIC UTILITIES
+# 2. LOGGING
 # ============================================================
 
 def log(message):
@@ -75,7 +77,7 @@ def log(message):
 
 
 def fail(message):
-    log("[ERROR] " + message)
+    log("\n[ERROR] " + message)
     sys.exit(1)
 
 
@@ -87,31 +89,31 @@ def utc_timestamp():
     )
 
 
+# ============================================================
+# 3. READ-ONLY HTTP REQUEST
+# ============================================================
+
 def http_request(method, path, params=None, private=False):
-    """
-    Read-only HTTP request.
-    No POST, PUT or DELETE operations are permitted.
-    """
 
     method = method.upper()
 
+    # Strict safety: GET only.
     if method != "GET":
-        fail("安全限制：程序只允许 GET 请求。")
+        fail("安全限制：只允许 GET 请求。")
 
     if params:
         path = path + "?" + urlencode(params)
 
-    url = BASE_URL + path
-
     headers = {
-    "Accept": "application/json",
-    "User-Agent": "OKX-Demo-Preflight/1.0 (Read-Only)",
-    "x-simulated-trading": SIMULATED_TRADING,
+        "Accept": "application/json",
+        "User-Agent": "OKX-Demo-Preflight/1.0 (Read-Only)",
+        "x-simulated-trading": SIMULATED_TRADING,
     }
 
     if private:
+
         if not API_KEY or not API_SECRET or not API_PASSPHRASE:
-            fail("缺少模拟盘 API Secrets。")
+            fail("GitHub Actions API Secrets 不完整。")
 
         timestamp = utc_timestamp()
         body = ""
@@ -134,17 +136,19 @@ def http_request(method, path, params=None, private=False):
         })
 
     request = Request(
-        url,
+        BASE_URL + path,
         headers=headers,
         method=method,
     )
 
     try:
         with urlopen(request, timeout=TIMEOUT) as response:
-            raw = response.read().decode("utf-8")
-            result = json.loads(raw)
+            result = json.loads(
+                response.read().decode("utf-8")
+            )
 
     except HTTPError as exc:
+
         try:
             error_body = exc.read().decode("utf-8")
         except Exception:
@@ -164,11 +168,11 @@ def http_request(method, path, params=None, private=False):
         fail("请求处理失败：" + str(exc))
 
     if not isinstance(result, dict):
-        fail("API 返回的数据格式异常。")
+        fail("API 返回格式异常。")
 
     if str(result.get("code", "")) != "0":
         fail(
-            "OKX API 返回错误："
+            "OKX API 错误："
             + str(result.get("code"))
             + " / "
             + str(result.get("msg"))
@@ -178,51 +182,345 @@ def http_request(method, path, params=None, private=False):
 
 
 # ============================================================
-# 4. PUBLIC MARKET CHECK
+# 4. CANDLE DATA
 # ============================================================
 
-def check_market():
-    log("\n========== MARKET CHECK ==========")
+def get_closed_candles(symbol, timeframe):
 
-    for symbol in SYMBOLS:
-        data = http_request(
-            "GET",
-            "/api/v5/market/candles",
-            {
-                "instId": symbol,
-                "bar": BAR,
-                "limit": "3",
-            },
+    data = http_request(
+        "GET",
+        "/api/v5/market/candles",
+        {
+            "instId": symbol,
+            "bar": timeframe,
+            "limit": CANDLE_LIMIT,
+        },
+    )
+
+    if not data:
+        fail(symbol + " " + timeframe + " 没有K线数据。")
+
+    candles = []
+
+    for item in data:
+
+        if len(item) < 5:
+            continue
+
+        # OKX candle field 8:
+        # 1 = completed, 0 = forming.
+        if len(item) > 8 and str(item[8]) != "1":
+            continue
+
+        try:
+            candles.append({
+                "timestamp": int(item[0]),
+                "open": float(item[1]),
+                "high": float(item[2]),
+                "low": float(item[3]),
+                "close": float(item[4]),
+                "volume": float(item[5]),
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
+
+    # OKX normally returns newest first.
+    candles.sort(key=lambda x: x["timestamp"])
+
+    # Remove duplicate timestamps.
+    unique = {}
+    for candle in candles:
+        unique[candle["timestamp"]] = candle
+
+    candles = list(unique.values())
+
+    if len(candles) < 60:
+        fail(
+            symbol + " " + timeframe
+            + " 已收盘K线不足60根，无法可靠计算指标。"
         )
 
-        if len(data) < 2:
-            fail(symbol + " K线数据不足。")
-
-        # OKX returns newest candles first.
-        # Index 0 may still be forming.
-        candle = data[1]
-
-        timestamp = candle[0]
-        open_price = float(candle[1])
-        high_price = float(candle[2])
-        low_price = float(candle[3])
-        close_price = float(candle[4])
-        volume = float(candle[5])
-
-        log("[OK] " + symbol)
-        log("  已收盘K线时间戳：" + str(timestamp))
-        log("  Open: " + str(open_price))
-        log("  High: " + str(high_price))
-        log("  Low: " + str(low_price))
-        log("  Close: " + str(close_price))
-        log("  Volume: " + str(volume))
+    return candles
 
 
 # ============================================================
-# 5. ACCOUNT CONFIGURATION CHECK
+# 5. EMA
+# ============================================================
+
+def ema_series(values, period):
+
+    if len(values) < period:
+        raise ValueError("EMA 数据长度不足")
+
+    alpha = 2.0 / (period + 1.0)
+
+    result = [None] * len(values)
+
+    initial = sum(values[:period]) / period
+    result[period - 1] = initial
+
+    current = initial
+
+    for i in range(period, len(values)):
+        current = (
+            values[i] * alpha
+            + current * (1.0 - alpha)
+        )
+        result[i] = current
+
+    return result
+
+
+# ============================================================
+# 6. RSI - WILDER METHOD
+# ============================================================
+
+def rsi_series(values, period=14):
+
+    result = [None] * len(values)
+
+    if len(values) <= period:
+        raise ValueError("RSI 数据长度不足")
+
+    gains = []
+    losses = []
+
+    for i in range(1, period + 1):
+
+        change = values[i] - values[i - 1]
+
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    def calculate_rsi(gain, loss):
+
+        if gain == 0 and loss == 0:
+            return 50.0
+
+        if loss == 0:
+            return 100.0
+
+        rs = gain / loss
+        return 100.0 - (100.0 / (1.0 + rs))
+
+    result[period] = calculate_rsi(
+        avg_gain,
+        avg_loss,
+    )
+
+    for i in range(period + 1, len(values)):
+
+        change = values[i] - values[i - 1]
+
+        gain = max(change, 0.0)
+        loss = max(-change, 0.0)
+
+        avg_gain = (
+            avg_gain * (period - 1) + gain
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) + loss
+        ) / period
+
+        result[i] = calculate_rsi(
+            avg_gain,
+            avg_loss,
+        )
+
+    return result
+
+
+# ============================================================
+# 7. INDICATOR CALCULATION
+# ============================================================
+
+def calculate_indicators(candles):
+
+    closes = [x["close"] for x in candles]
+
+    ema20 = ema_series(closes, 20)
+    ema50 = ema_series(closes, 50)
+    rsi14 = rsi_series(closes, 14)
+
+    index = len(closes) - 1
+
+    return {
+        "close": closes[index],
+        "ema20": ema20[index],
+        "ema50": ema50[index],
+        "rsi14": rsi14[index],
+        "previous_rsi14": rsi14[index - 1],
+        "timestamp": candles[index]["timestamp"],
+    }
+
+
+# ============================================================
+# 8. HIGHER TIMEFRAME DIRECTION
+# ============================================================
+
+def determine_trend(indicators):
+
+    close = indicators["close"]
+    ema20 = indicators["ema20"]
+    ema50 = indicators["ema50"]
+    rsi = indicators["rsi14"]
+
+    if (
+        ema20 > ema50
+        and close > ema20
+        and rsi > 50
+    ):
+        return "LONG"
+
+    if (
+        ema20 < ema50
+        and close < ema20
+        and rsi < 50
+    ):
+        return "SHORT"
+
+    return "NEUTRAL"
+
+
+# ============================================================
+# 9. 15-MINUTE ENTRY TRIGGER
+# ============================================================
+
+def determine_15m_trigger(indicators):
+
+    close = indicators["close"]
+    ema20 = indicators["ema20"]
+
+    current_rsi = indicators["rsi14"]
+    previous_rsi = indicators["previous_rsi14"]
+
+    if previous_rsi is None or current_rsi is None:
+        return "NEUTRAL"
+
+    # Long trigger:
+    # RSI crosses above 50 and close is above EMA20.
+    if (
+        previous_rsi <= 50
+        and current_rsi > 50
+        and close > ema20
+    ):
+        return "LONG"
+
+    # Short trigger:
+    # RSI crosses below 50 and close is below EMA20.
+    if (
+        previous_rsi >= 50
+        and current_rsi < 50
+        and close < ema20
+    ):
+        return "SHORT"
+
+    return "NEUTRAL"
+
+
+# ============================================================
+# 10. FIVE-TIMEFRAME CONFLUENCE
+# ============================================================
+
+def analyze_symbol(symbol):
+
+    log("\n========================================")
+    log("分析品种：" + symbol)
+    log("========================================")
+
+    results = {}
+
+    for timeframe in TIMEFRAMES:
+
+        candles = get_closed_candles(
+            symbol,
+            timeframe,
+        )
+
+        indicators = calculate_indicators(candles)
+
+        if timeframe == "15m":
+            direction = determine_15m_trigger(indicators)
+        else:
+            direction = determine_trend(indicators)
+
+        results[timeframe] = {
+            "direction": direction,
+            "indicators": indicators,
+        }
+
+        log("\n周期：" + timeframe)
+        log("方向：" + direction)
+        log("收盘价：" + str(round(indicators["close"], 6)))
+        log("EMA20：" + str(round(indicators["ema20"], 6)))
+        log("EMA50：" + str(round(indicators["ema50"], 6)))
+        log("RSI14：" + str(round(indicators["rsi14"], 2)))
+
+    higher_timeframes = [
+        "1W",
+        "1D",
+        "4H",
+        "1H",
+    ]
+
+    higher_directions = [
+        results[x]["direction"]
+        for x in higher_timeframes
+    ]
+
+    trigger = results["15m"]["direction"]
+
+    all_long = (
+        all(x == "LONG" for x in higher_directions)
+        and trigger == "LONG"
+    )
+
+    all_short = (
+        all(x == "SHORT" for x in higher_directions)
+        and trigger == "SHORT"
+    )
+
+    log("\n---------- 严格共振结果 ----------")
+
+    if all_long:
+
+        log("[SIGNAL] LONG")
+        log("五个周期全部满足多头共振条件。")
+        return "LONG"
+
+    if all_short:
+
+        log("[SIGNAL] SHORT")
+        log("五个周期全部满足空头共振条件。")
+        return "SHORT"
+
+    log("[WAIT] NEUTRAL")
+    log("五周期没有全部同向，不生成入场信号。")
+
+    for timeframe in TIMEFRAMES:
+
+        direction = results[timeframe]["direction"]
+
+        log(
+            "未满足条件："
+            + timeframe
+            + " 当前为 "
+            + direction
+        )
+
+    return "NEUTRAL"
+
+
+# ============================================================
+# 11. ACCOUNT CONFIGURATION CHECK
 # ============================================================
 
 def check_account_config():
+
     log("\n========== ACCOUNT CONFIG ==========")
 
     data = http_request(
@@ -234,29 +532,22 @@ def check_account_config():
     if not data:
         fail("无法读取账户配置。")
 
-    config = data[0]
+    position_mode = str(data[0].get("posMode", ""))
 
-    position_mode = str(config.get("posMode", ""))
-
-    log("账户持仓模式：" + position_mode)
+    log("持仓模式：" + position_mode)
 
     if position_mode != EXPECTED_POSITION_MODE:
-        fail(
-            "持仓模式不符合要求。"
-            "预期："
-            + EXPECTED_POSITION_MODE
-            + "；实际："
-            + position_mode
-        )
+        fail("账户持仓模式与预期不一致。")
 
     log("[OK] 双向持仓模式检查通过。")
 
 
 # ============================================================
-# 6. ACCOUNT BALANCE CHECK
+# 12. BALANCE CHECK
 # ============================================================
 
 def check_balance():
+
     log("\n========== ACCOUNT BALANCE ==========")
 
     data = http_request(
@@ -272,43 +563,34 @@ def check_balance():
 
     total_equity = account.get("totalEq", "")
 
-    if total_equity == "":
-        fail("账户总权益字段缺失。")
-
     try:
-        total_equity_value = float(total_equity)
+        total_equity = float(total_equity)
     except (ValueError, TypeError):
-        fail("账户总权益格式异常。")
+        fail("账户总权益数据异常。")
 
-    log("账户总权益（USD计价）：" + str(total_equity_value))
+    log("账户总权益（USD计价）：" + str(total_equity))
 
-    details = account.get("details", [])
+    for item in account.get("details", []):
 
-    usdt_found = False
-
-    for item in details:
         if item.get("ccy") == "USDT":
-            usdt_found = True
+
             log("USDT余额：" + str(item.get("cashBal", "")))
             log("USDT可用余额：" + str(item.get("availBal", "")))
 
-    if not usdt_found:
-        log("[WARNING] 未找到独立的 USDT 余额记录。")
-
-    if total_equity_value <= 0:
+    if total_equity <= 0:
         fail("账户总权益异常。")
-
-    return total_equity_value
 
 
 # ============================================================
-# 7. LEVERAGE AND MARGIN MODE CHECK
+# 13. LEVERAGE CHECK
 # ============================================================
 
 def check_leverage():
+
     log("\n========== LEVERAGE CHECK ==========")
 
     for symbol in SYMBOLS:
+
         for side in ("long", "short"):
 
             data = http_request(
@@ -324,15 +606,14 @@ def check_leverage():
 
             if not data:
                 fail(
-                    symbol
-                    + " "
-                    + side
-                    + " 方向未返回杠杆信息。"
+                    symbol + " "
+                    + side + " 杠杆信息缺失。"
                 )
 
             matched = False
 
             for item in data:
+
                 actual_mode = str(item.get("mgnMode", ""))
                 actual_leverage = str(item.get("lever", ""))
                 actual_side = str(item.get("posSide", ""))
@@ -361,7 +642,7 @@ def check_leverage():
                     symbol
                     + " "
                     + side
-                    + " 杠杆或全仓模式不符合预期。"
+                    + " 杠杆检查不符合预期。"
                     + "程序不会自动修改账户设置。"
                 )
 
@@ -369,47 +650,60 @@ def check_leverage():
 
 
 # ============================================================
-# 8. MAIN
+# 14. MAIN
 # ============================================================
 
 def main():
+
     log("========================================")
-    log("OKX DEMO READ-ONLY PREFLIGHT")
-    log("模拟盘只读预检程序")
+    log("OKX FIVE-TIMEFRAME CONFLUENCE SYSTEM")
+    log("五周期严格共振分析系统")
+    log("READ-ONLY / DEMO ONLY")
     log("========================================")
 
-    log("交易模式：模拟盘")
-    log("下单功能：永久关闭")
-    log("撤单功能：永久关闭")
-    log("账户设置修改：永久关闭")
-    log("K线周期：" + BAR)
     log("交易品种：" + ", ".join(SYMBOLS))
+    log("分析周期：" + ", ".join(TIMEFRAMES))
 
-    log("\n========== RISK PARAMETERS ==========")
+    log("\n========== RISK CONFIGURATION ==========")
+
     log("参考权益：" + str(REFERENCE_EQUITY) + " USDT")
-    log("单笔计划风险：" + str(RISK_FRACTION * 100) + "%")
-    log(
-        "计划风险金额："
-        + str(REFERENCE_EQUITY * RISK_FRACTION)
-        + " USDT"
-    )
-    log("最大名义仓位上限：" + str(MAX_NOTIONAL_USDT) + " USDT")
-    log("最大同时持仓数：" + str(MAX_POSITIONS))
-    log("注意：以上仅为配置参数，不代表实际风险保证。")
+    log("单笔计划风险：" + str(REFERENCE_EQUITY * RISK_FRACTION) + " USDT")
+    log("最大名义仓位：" + str(MAX_NOTIONAL_USDT) + " USDT")
+    log("最大同时持仓：" + str(MAX_POSITIONS))
+    log("杠杆目标：" + EXPECTED_LEVERAGE + "倍")
+    log("保证金模式：" + EXPECTED_MARGIN_MODE)
+    log("持仓模式：" + EXPECTED_POSITION_MODE)
+
+    log("\n安全限制：")
+    log("只读取行情和账户信息。")
+    log("不发送任何订单。")
+    log("不修改账户设置。")
 
     if not API_KEY or not API_SECRET or not API_PASSPHRASE:
         fail("GitHub Actions Secrets 不完整。")
 
-    check_market()
+    # Market analysis.
+    signals = {}
+
+    for symbol in SYMBOLS:
+        signals[symbol] = analyze_symbol(symbol)
+
+    # Account read-only preflight.
     check_account_config()
     check_balance()
     check_leverage()
 
+    # Final summary.
     log("\n========================================")
-    log("[OK] Read-only preflight passed")
-    log("模拟盘只读预检全部通过。")
-    log("当前程序没有发送任何交易订单。")
+    log("FINAL SIGNAL SUMMARY")
     log("========================================")
+
+    for symbol, signal in signals.items():
+        log(symbol + " : " + signal)
+
+    log("\n[OK] Read-only preflight passed")
+    log("[OK] Five-timeframe analysis completed")
+    log("本次运行没有发送任何交易订单。")
 
 
 if __name__ == "__main__":
