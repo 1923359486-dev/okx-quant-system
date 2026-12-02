@@ -1,237 +1,165 @@
 
 #!/usr/bin/env python3
-# OKX Demo Trading System - Phase 1
-# DEMO ONLY: read-only preflight. No order placement.
-
-import os
-import sys
-import json
-import hmac
-import base64
-import hashlib
-import urllib.parse
-import urllib.request
+"""OKX BTC/ETH 15m signal monitor. Public market data only; never places orders."""
+import json, os, sys
 from datetime import datetime, timezone
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
-# 固定模拟盘 API 地址，不允许通过环境变量切换实盘
-BASE_URL = "https://www.okx.com"
-SIMULATED_TRADING = "1"
-
-# 交易配置
+BASE = os.getenv("OKX_API_BASE", "https://www.okx.com")
 SYMBOLS = ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
 BAR = "15m"
-LEVERAGE = "10"
-MARGIN_MODE = "cross"
-POSITION_MODE = "long_short_mode"
-
-REFERENCE_EQUITY = 70000.0
-RISK_FRACTION = 0.001
-MAX_NOTIONAL = 3500.0
-MAX_POSITIONS = 1
-
-TIMEOUT = 15
+LIMIT = "200"
+EQUITY = float(os.getenv("REFERENCE_EQUITY_USDT", "500"))
+RISK_FRACTION = 0.005        # 0.5% = 2.50 USDT on 500 USDT
+MAX_NOTIONAL_FRACTION = 0.25 # cap reference exposure at 125 USDT, 1x basis
+ATR_STOP_MULT = 1.5
+REWARD_RISK = 2.0
 
 
-def stop(message):
-    print(f"[STOP] {message}")
-    sys.exit(1)
+def get_candles(inst_id):
+    query = urlencode({"instId": inst_id, "bar": BAR, "limit": LIMIT})
+    req = Request(f"{BASE}/api/v5/market/candles?{query}",
+                  headers={"User-Agent": "OKX-15m-signal-monitor/1.0"})
+    with urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("code") != "0":
+        raise RuntimeError(f"OKX API error for {inst_id}: {payload}")
+    rows = payload.get("data", [])
+    # OKX returns newest first. Keep only confirmed/closed candles (confirm='1').
+    rows = [r for r in rows if len(r) >= 9 and r[8] == "1"]
+    rows.reverse()
+    if len(rows) < 60:
+        raise RuntimeError(f"Not enough closed candles for {inst_id}: {len(rows)}")
+    return [{
+        "ts": int(r[0]), "open": float(r[1]), "high": float(r[2]),
+        "low": float(r[3]), "close": float(r[4]), "volume": float(r[5])
+    } for r in rows]
 
 
-def get_credentials():
-    key = os.getenv("OKX_DEMO_API_KEY", "").strip()
-    secret = os.getenv("OKX_DEMO_SECRET", "").strip()
-    passphrase = os.getenv("OKX_DEMO_PASSPHRASE", "").strip()
-
-    if not all([key, secret, passphrase]):
-        stop("GitHub Secrets 不完整，请检查三个密钥名称。")
-
-    return key, secret, passphrase
+def ema(values, period):
+    alpha = 2 / (period + 1)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(alpha * v + (1 - alpha) * out[-1])
+    return out
 
 
-def timestamp():
-    return datetime.now(timezone.utc).isoformat(
-        timespec="milliseconds"
-    ).replace("+00:00", "Z")
+def rsi(values, period=14):
+    gains, losses = [], []
+    for i in range(1, len(values)):
+        d = values[i] - values[i-1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    ag = sum(gains[:period]) / period
+    al = sum(losses[:period]) / period
+    result = [None] * period
+    result.append(100 if al == 0 else 100 - 100 / (1 + ag/al))
+    for i in range(period, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+        result.append(100 if al == 0 else 100 - 100 / (1 + ag/al))
+    return result
 
 
-def sign(secret, message):
-    digest = hmac.new(
-        secret.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256
-    ).digest()
-    return base64.b64encode(digest).decode()
+def atr(candles, period=14):
+    trs = []
+    for i, c in enumerate(candles):
+        if i == 0:
+            tr = c["high"] - c["low"]
+        else:
+            prev = candles[i-1]["close"]
+            tr = max(c["high"] - c["low"],
+                     abs(c["high"] - prev), abs(c["low"] - prev))
+        trs.append(tr)
+    # Wilder smoothing
+    a = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        a = (a * (period - 1) + tr) / period
+    return a
 
 
-def request(method, path, private=False):
-    headers = {
-        "Content-Type": "application/json",
-        "x-simulated-trading": SIMULATED_TRADING,
+def analyze(inst_id):
+    candles = get_candles(inst_id)
+    closes = [c["close"] for c in candles]
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    r = rsi(closes, 14)
+    m12, m26 = ema(closes, 12), ema(closes, 26)
+    macd = [a-b for a, b in zip(m12, m26)]
+    sig = ema(macd, 9)
+    i = len(candles) - 1
+    prev = i - 1
+    side = "观望"
+    if (e20[i] > e50[i] and closes[i] > e20[i] and
+        52 <= r[i] <= 70 and macd[i] > sig[i] and macd[prev] <= sig[prev]):
+        side = "做多候选"
+    elif (e20[i] < e50[i] and closes[i] < e20[i] and
+          30 <= r[i] <= 48 and macd[i] < sig[i] and macd[prev] >= sig[prev]):
+        side = "做空候选"
+
+    price = closes[i]
+    a = atr(candles)
+    stop_dist = ATR_STOP_MULT * a
+    risk_budget = EQUITY * RISK_FRACTION
+    max_notional = EQUITY * MAX_NOTIONAL_FRACTION
+    # Notional is capped; the resulting loss at stop can be below risk budget.
+    risk_sized_notional = (risk_budget * price / stop_dist) if stop_dist > 0 else 0
+    notional = min(max_notional, risk_sized_notional)
+    if side == "做多候选":
+        stop = price - stop_dist
+        target = price + REWARD_RISK * stop_dist
+    elif side == "做空候选":
+        stop = price + stop_dist
+        target = price - REWARD_RISK * stop_dist
+    else:
+        stop = target = None
+        notional = 0
+
+    ts = datetime.fromtimestamp(candles[i]["ts"]/1000, timezone.utc)
+    return {
+        "instrument": inst_id,
+        "timeframe": BAR,
+        "closed_candle_utc": ts.isoformat(),
+        "signal": side,
+        "close": round(price, 8),
+        "ema20": round(e20[i], 8),
+        "ema50": round(e50[i], 8),
+        "rsi14": round(r[i], 2),
+        "macd": round(macd[i], 8),
+        "macd_signal": round(sig[i], 8),
+        "atr14": round(a, 8),
+        "reference_entry": round(price, 8) if side != "观望" else None,
+        "reference_stop": round(stop, 8) if stop is not None else None,
+        "reference_take_profit_2R": round(target, 8) if target is not None else None,
+        "reference_notional_usdt": round(notional, 2),
+        "risk_budget_usdt": round(risk_budget, 2),
+        "max_notional_usdt": round(max_notional, 2),
+        "note": "仅为信号和参考计划；不构成订单，不含手续费/滑点/资金费率。"
     }
-
-    if private:
-        key, secret, passphrase = get_credentials()
-        ts = timestamp()
-        signature = sign(secret, ts + method + path)
-
-        headers.update({
-            "OK-ACCESS-KEY": key,
-            "OK-ACCESS-SIGN": signature,
-            "OK-ACCESS-TIMESTAMP": ts,
-            "OK-ACCESS-PASSPHRASE": passphrase,
-        })
-
-    req = urllib.request.Request(
-        BASE_URL + path,
-        headers=headers,
-        method=method
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        stop(f"请求失败：{type(exc).__name__}: {exc}")
-
-    if result.get("code") != "0":
-        stop(
-            "OKX 返回错误："
-            + str(result.get("code"))
-            + " "
-            + str(result.get("msg"))
-        )
-
-    return result.get("data", [])
-
-
-def check_market():
-    print("\n===== 公共行情检查 =====")
-
-    for symbol in SYMBOLS:
-        query = urllib.parse.urlencode({
-            "instId": symbol,
-            "bar": BAR,
-            "limit": "3"
-        })
-
-        data = request(
-            "GET",
-            "/api/v5/market/candles?" + query
-        )
-
-        if not data:
-            stop(f"{symbol} 没有获取到行情。")
-
-        latest = data[0]
-        print(
-            f"{symbol}: 最新价格={latest[4]}, "
-            f"K线时间戳={latest[0]}"
-        )
-
-    print("[OK] BTC 和 ETH 行情获取成功。")
-
-
-def check_account():
-    print("\n===== 模拟盘账户检查 =====")
-
-    config = request(
-        "GET",
-        "/api/v5/account/config",
-        private=True
-    )
-
-    if not config:
-        stop("无法读取账户配置。")
-
-    account = config[0]
-    pos_mode = account.get("posMode")
-
-    print("账户持仓模式：", pos_mode)
-
-    if pos_mode != POSITION_MODE:
-        stop("账户不是双向持仓模式，停止后续流程。")
-
-    balance = request(
-        "GET",
-        "/api/v5/account/balance",
-        private=True
-    )
-
-    if not balance:
-        stop("无法读取模拟盘余额。")
-
-    total_equity = float(balance[0].get("totalEq", 0) or 0)
-
-    print(f"模拟盘账户总权益：{total_equity:.2f} USDT")
-
-    if total_equity <= 0:
-        stop("账户权益异常。")
-
-    risk_budget = REFERENCE_EQUITY * RISK_FRACTION
-
-    print(f"参考权益：{REFERENCE_EQUITY:.2f} USDT")
-    print(f"单笔计划风险：{risk_budget:.2f} USDT")
-    print(f"最大名义仓位：{MAX_NOTIONAL:.2f} USDT")
-    print(f"目标杠杆：{LEVERAGE} 倍")
-    print(f"保证金模式：{MARGIN_MODE}")
-    print(f"最大同时持仓：{MAX_POSITIONS}")
-
-    print("[OK] 模拟盘账户读取成功。")
-
-
-def check_leverage():
-    print("\n===== 杠杆设置检查 =====")
-
-    for symbol in SYMBOLS:
-        query = urllib.parse.urlencode({
-            "instId": symbol,
-            "mgnMode": MARGIN_MODE
-        })
-
-        data = request(
-            "GET",
-            "/api/v5/account/leverage-info?" + query,
-            private=True
-        )
-
-        if not data:
-            stop(f"{symbol} 无法读取杠杆信息。")
-
-        sides = {
-            item.get("posSide"): item.get("lever")
-            for item in data
-        }
-
-        print(f"{symbol} 杠杆信息：{sides}")
-
-        for side in ("long", "short"):
-            if str(sides.get(side)) != LEVERAGE:
-                stop(
-                    f"{symbol} {side}方向杠杆不是"
-                    f"{LEVERAGE}倍，停止检查。"
-                )
-
-    print("[OK] BTC、ETH 多空杠杆均为10倍。")
 
 
 def main():
-    print("=" * 48)
-    print("OKX 模拟盘自动交易系统 - 第一阶段")
-    print("模式：只读检查，不执行任何订单")
-    print("模拟盘请求标识：x-simulated-trading: 1")
-    print("=" * 48)
-
-    get_credentials()
-    check_market()
-    check_account()
-    check_leverage()
-
-    print("\n" + "=" * 48)
-    print("全部检查通过。")
-    print("当前程序没有开仓、平仓或修改账户设置。")
-    print("下一阶段：策略信号、仓位计算与模拟盘订单模块。")
-    print("=" * 48)
-
-
+    results, errors = [], []
+    for symbol in SYMBOLS:
+        try:
+            results.append(analyze(symbol))
+        except Exception as exc:
+            errors.append({"instrument": symbol, "error": str(exc)})
+    report = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "mode": "PUBLIC_DATA_SIGNAL_ONLY_NO_ORDER_EXECUTION",
+        "reference_equity_usdt": EQUITY,
+        "risk_fraction": RISK_FRACTION,
+        "results": results,
+        "errors": errors
+    }
+    os.makedirs("reports", exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = f"reports/signal-{stamp}.json"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if errors and not results:
+        sys.exit(1)
 if __name__ == "__main__":
     main()
