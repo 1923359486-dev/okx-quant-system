@@ -1,165 +1,415 @@
 
 #!/usr/bin/env python3
-"""OKX BTC/ETH 15m signal monitor. Public market data only; never places orders."""
-import json, os, sys
+# -*- coding: utf-8 -*-
+
+"""
+OKX Demo Trading System - Phase 1
+
+SIMULATED ACCOUNT ONLY.
+READ-ONLY PREFLIGHT.
+
+This script:
+- Reads BTC/ETH 15m market candles.
+- Reads OKX account configuration and balance.
+- Checks cross margin, hedge mode and leverage.
+- NEVER places, amends or cancels orders.
+- NEVER changes account settings.
+"""
+
+import os
+import sys
+import json
+import hmac
+import base64
+import hashlib
 from datetime import datetime, timezone
-from urllib.request import Request, urlopen
 from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
-BASE = os.getenv("OKX_API_BASE", "https://www.okx.com")
-SYMBOLS = ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
+
+# ============================================================
+# 1. SYSTEM CONFIGURATION
+# ============================================================
+
+BASE_URL = "https://www.okx.com"
+
+# Force simulated trading header on every request.
+SIMULATED_TRADING = "1"
+
+SYMBOLS = [
+    "BTC-USDT-SWAP",
+    "ETH-USDT-SWAP",
+]
+
 BAR = "15m"
-LIMIT = "200"
-EQUITY = float(os.getenv("REFERENCE_EQUITY_USDT", "500"))
-RISK_FRACTION = 0.005        # 0.5% = 2.50 USDT on 500 USDT
-MAX_NOTIONAL_FRACTION = 0.25 # cap reference exposure at 125 USDT, 1x basis
-ATR_STOP_MULT = 1.5
-REWARD_RISK = 2.0
+
+# User-approved risk parameters.
+REFERENCE_EQUITY = 70000.0
+RISK_FRACTION = 0.001
+MAX_NOTIONAL_USDT = 3500.0
+MAX_POSITIONS = 1
+
+EXPECTED_LEVERAGE = "10"
+EXPECTED_MARGIN_MODE = "cross"
+EXPECTED_POSITION_MODE = "long_short_mode"
+
+TIMEOUT = 20
 
 
-def get_candles(inst_id):
-    query = urlencode({"instId": inst_id, "bar": BAR, "limit": LIMIT})
-    req = Request(f"{BASE}/api/v5/market/candles?{query}",
-                  headers={"User-Agent": "OKX-15m-signal-monitor/1.0"})
-    with urlopen(req, timeout=15) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    if payload.get("code") != "0":
-        raise RuntimeError(f"OKX API error for {inst_id}: {payload}")
-    rows = payload.get("data", [])
-    # OKX returns newest first. Keep only confirmed/closed candles (confirm='1').
-    rows = [r for r in rows if len(r) >= 9 and r[8] == "1"]
-    rows.reverse()
-    if len(rows) < 60:
-        raise RuntimeError(f"Not enough closed candles for {inst_id}: {len(rows)}")
-    return [{
-        "ts": int(r[0]), "open": float(r[1]), "high": float(r[2]),
-        "low": float(r[3]), "close": float(r[4]), "volume": float(r[5])
-    } for r in rows]
+# ============================================================
+# 2. API CREDENTIALS
+# ============================================================
+
+API_KEY = os.getenv("OKX_DEMO_API_KEY", "").strip()
+API_SECRET = os.getenv("OKX_DEMO_SECRET", "").strip()
+API_PASSPHRASE = os.getenv("OKX_DEMO_PASSPHRASE", "").strip()
 
 
-def ema(values, period):
-    alpha = 2 / (period + 1)
-    out = [values[0]]
-    for v in values[1:]:
-        out.append(alpha * v + (1 - alpha) * out[-1])
-    return out
+# ============================================================
+# 3. BASIC UTILITIES
+# ============================================================
+
+def log(message):
+    print(message, flush=True)
 
 
-def rsi(values, period=14):
-    gains, losses = [], []
-    for i in range(1, len(values)):
-        d = values[i] - values[i-1]
-        gains.append(max(d, 0))
-        losses.append(max(-d, 0))
-    ag = sum(gains[:period]) / period
-    al = sum(losses[:period]) / period
-    result = [None] * period
-    result.append(100 if al == 0 else 100 - 100 / (1 + ag/al))
-    for i in range(period, len(gains)):
-        ag = (ag * (period - 1) + gains[i]) / period
-        al = (al * (period - 1) + losses[i]) / period
-        result.append(100 if al == 0 else 100 - 100 / (1 + ag/al))
-    return result
+def fail(message):
+    log("[ERROR] " + message)
+    sys.exit(1)
 
 
-def atr(candles, period=14):
-    trs = []
-    for i, c in enumerate(candles):
-        if i == 0:
-            tr = c["high"] - c["low"]
-        else:
-            prev = candles[i-1]["close"]
-            tr = max(c["high"] - c["low"],
-                     abs(c["high"] - prev), abs(c["low"] - prev))
-        trs.append(tr)
-    # Wilder smoothing
-    a = sum(trs[:period]) / period
-    for tr in trs[period:]:
-        a = (a * (period - 1) + tr) / period
-    return a
+def utc_timestamp():
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
-def analyze(inst_id):
-    candles = get_candles(inst_id)
-    closes = [c["close"] for c in candles]
-    e20, e50 = ema(closes, 20), ema(closes, 50)
-    r = rsi(closes, 14)
-    m12, m26 = ema(closes, 12), ema(closes, 26)
-    macd = [a-b for a, b in zip(m12, m26)]
-    sig = ema(macd, 9)
-    i = len(candles) - 1
-    prev = i - 1
-    side = "观望"
-    if (e20[i] > e50[i] and closes[i] > e20[i] and
-        52 <= r[i] <= 70 and macd[i] > sig[i] and macd[prev] <= sig[prev]):
-        side = "做多候选"
-    elif (e20[i] < e50[i] and closes[i] < e20[i] and
-          30 <= r[i] <= 48 and macd[i] < sig[i] and macd[prev] >= sig[prev]):
-        side = "做空候选"
+def http_request(method, path, params=None, private=False):
+    """
+    Read-only HTTP request.
+    No POST, PUT or DELETE operations are permitted.
+    """
 
-    price = closes[i]
-    a = atr(candles)
-    stop_dist = ATR_STOP_MULT * a
-    risk_budget = EQUITY * RISK_FRACTION
-    max_notional = EQUITY * MAX_NOTIONAL_FRACTION
-    # Notional is capped; the resulting loss at stop can be below risk budget.
-    risk_sized_notional = (risk_budget * price / stop_dist) if stop_dist > 0 else 0
-    notional = min(max_notional, risk_sized_notional)
-    if side == "做多候选":
-        stop = price - stop_dist
-        target = price + REWARD_RISK * stop_dist
-    elif side == "做空候选":
-        stop = price + stop_dist
-        target = price - REWARD_RISK * stop_dist
-    else:
-        stop = target = None
-        notional = 0
+    method = method.upper()
 
-    ts = datetime.fromtimestamp(candles[i]["ts"]/1000, timezone.utc)
-    return {
-        "instrument": inst_id,
-        "timeframe": BAR,
-        "closed_candle_utc": ts.isoformat(),
-        "signal": side,
-        "close": round(price, 8),
-        "ema20": round(e20[i], 8),
-        "ema50": round(e50[i], 8),
-        "rsi14": round(r[i], 2),
-        "macd": round(macd[i], 8),
-        "macd_signal": round(sig[i], 8),
-        "atr14": round(a, 8),
-        "reference_entry": round(price, 8) if side != "观望" else None,
-        "reference_stop": round(stop, 8) if stop is not None else None,
-        "reference_take_profit_2R": round(target, 8) if target is not None else None,
-        "reference_notional_usdt": round(notional, 2),
-        "risk_budget_usdt": round(risk_budget, 2),
-        "max_notional_usdt": round(max_notional, 2),
-        "note": "仅为信号和参考计划；不构成订单，不含手续费/滑点/资金费率。"
+    if method != "GET":
+        fail("安全限制：程序只允许 GET 请求。")
+
+    if params:
+        path = path + "?" + urlencode(params)
+
+    url = BASE_URL + path
+
+    headers = {
+        "Accept": "application/json",
+        "x-simulated-trading": SIMULATED_TRADING,
     }
 
+    if private:
+        if not API_KEY or not API_SECRET or not API_PASSPHRASE:
+            fail("缺少模拟盘 API Secrets。")
+
+        timestamp = utc_timestamp()
+        body = ""
+
+        prehash = timestamp + method + path + body
+
+        signature = hmac.new(
+            API_SECRET.encode("utf-8"),
+            prehash.encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+
+        signature = base64.b64encode(signature).decode()
+
+        headers.update({
+            "OK-ACCESS-KEY": API_KEY,
+            "OK-ACCESS-SIGN": signature,
+            "OK-ACCESS-TIMESTAMP": timestamp,
+            "OK-ACCESS-PASSPHRASE": API_PASSPHRASE,
+        })
+
+    request = Request(
+        url,
+        headers=headers,
+        method=method,
+    )
+
+    try:
+        with urlopen(request, timeout=TIMEOUT) as response:
+            raw = response.read().decode("utf-8")
+            result = json.loads(raw)
+
+    except HTTPError as exc:
+        try:
+            error_body = exc.read().decode("utf-8")
+        except Exception:
+            error_body = "无法读取错误详情"
+
+        fail(
+            "HTTP 请求失败，状态码："
+            + str(exc.code)
+            + "\n服务器返回："
+            + error_body[:1500]
+        )
+
+    except URLError as exc:
+        fail("网络连接失败：" + str(exc.reason))
+
+    except Exception as exc:
+        fail("请求处理失败：" + str(exc))
+
+    if not isinstance(result, dict):
+        fail("API 返回的数据格式异常。")
+
+    if str(result.get("code", "")) != "0":
+        fail(
+            "OKX API 返回错误："
+            + str(result.get("code"))
+            + " / "
+            + str(result.get("msg"))
+        )
+
+    return result.get("data", [])
+
+
+# ============================================================
+# 4. PUBLIC MARKET CHECK
+# ============================================================
+
+def check_market():
+    log("\n========== MARKET CHECK ==========")
+
+    for symbol in SYMBOLS:
+        data = http_request(
+            "GET",
+            "/api/v5/market/candles",
+            {
+                "instId": symbol,
+                "bar": BAR,
+                "limit": "3",
+            },
+        )
+
+        if len(data) < 2:
+            fail(symbol + " K线数据不足。")
+
+        # OKX returns newest candles first.
+        # Index 0 may still be forming.
+        candle = data[1]
+
+        timestamp = candle[0]
+        open_price = float(candle[1])
+        high_price = float(candle[2])
+        low_price = float(candle[3])
+        close_price = float(candle[4])
+        volume = float(candle[5])
+
+        log("[OK] " + symbol)
+        log("  已收盘K线时间戳：" + str(timestamp))
+        log("  Open: " + str(open_price))
+        log("  High: " + str(high_price))
+        log("  Low: " + str(low_price))
+        log("  Close: " + str(close_price))
+        log("  Volume: " + str(volume))
+
+
+# ============================================================
+# 5. ACCOUNT CONFIGURATION CHECK
+# ============================================================
+
+def check_account_config():
+    log("\n========== ACCOUNT CONFIG ==========")
+
+    data = http_request(
+        "GET",
+        "/api/v5/account/config",
+        private=True,
+    )
+
+    if not data:
+        fail("无法读取账户配置。")
+
+    config = data[0]
+
+    position_mode = str(config.get("posMode", ""))
+
+    log("账户持仓模式：" + position_mode)
+
+    if position_mode != EXPECTED_POSITION_MODE:
+        fail(
+            "持仓模式不符合要求。"
+            "预期："
+            + EXPECTED_POSITION_MODE
+            + "；实际："
+            + position_mode
+        )
+
+    log("[OK] 双向持仓模式检查通过。")
+
+
+# ============================================================
+# 6. ACCOUNT BALANCE CHECK
+# ============================================================
+
+def check_balance():
+    log("\n========== ACCOUNT BALANCE ==========")
+
+    data = http_request(
+        "GET",
+        "/api/v5/account/balance",
+        private=True,
+    )
+
+    if not data:
+        fail("无法读取模拟盘余额。")
+
+    account = data[0]
+
+    total_equity = account.get("totalEq", "")
+
+    if total_equity == "":
+        fail("账户总权益字段缺失。")
+
+    try:
+        total_equity_value = float(total_equity)
+    except (ValueError, TypeError):
+        fail("账户总权益格式异常。")
+
+    log("账户总权益（USD计价）：" + str(total_equity_value))
+
+    details = account.get("details", [])
+
+    usdt_found = False
+
+    for item in details:
+        if item.get("ccy") == "USDT":
+            usdt_found = True
+            log("USDT余额：" + str(item.get("cashBal", "")))
+            log("USDT可用余额：" + str(item.get("availBal", "")))
+
+    if not usdt_found:
+        log("[WARNING] 未找到独立的 USDT 余额记录。")
+
+    if total_equity_value <= 0:
+        fail("账户总权益异常。")
+
+    return total_equity_value
+
+
+# ============================================================
+# 7. LEVERAGE AND MARGIN MODE CHECK
+# ============================================================
+
+def check_leverage():
+    log("\n========== LEVERAGE CHECK ==========")
+
+    for symbol in SYMBOLS:
+        for side in ("long", "short"):
+
+            data = http_request(
+                "GET",
+                "/api/v5/account/leverage-info",
+                {
+                    "instId": symbol,
+                    "mgnMode": EXPECTED_MARGIN_MODE,
+                    "posSide": side,
+                },
+                private=True,
+            )
+
+            if not data:
+                fail(
+                    symbol
+                    + " "
+                    + side
+                    + " 方向未返回杠杆信息。"
+                )
+
+            matched = False
+
+            for item in data:
+                actual_mode = str(item.get("mgnMode", ""))
+                actual_leverage = str(item.get("lever", ""))
+                actual_side = str(item.get("posSide", ""))
+
+                log(
+                    symbol
+                    + " / "
+                    + side
+                    + " / margin="
+                    + actual_mode
+                    + " / leverage="
+                    + actual_leverage
+                    + " / posSide="
+                    + actual_side
+                )
+
+                if (
+                    actual_mode == EXPECTED_MARGIN_MODE
+                    and actual_leverage == EXPECTED_LEVERAGE
+                    and actual_side == side
+                ):
+                    matched = True
+
+            if not matched:
+                fail(
+                    symbol
+                    + " "
+                    + side
+                    + " 杠杆或全仓模式不符合预期。"
+                    + "程序不会自动修改账户设置。"
+                )
+
+            log("[OK] " + symbol + " " + side + " 检查通过。")
+
+
+# ============================================================
+# 8. MAIN
+# ============================================================
 
 def main():
-    results, errors = [], []
-    for symbol in SYMBOLS:
-        try:
-            results.append(analyze(symbol))
-        except Exception as exc:
-            errors.append({"instrument": symbol, "error": str(exc)})
-    report = {
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "mode": "PUBLIC_DATA_SIGNAL_ONLY_NO_ORDER_EXECUTION",
-        "reference_equity_usdt": EQUITY,
-        "risk_fraction": RISK_FRACTION,
-        "results": results,
-        "errors": errors
-    }
-    os.makedirs("reports", exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = f"reports/signal-{stamp}.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    if errors and not results:
-        sys.exit(1)
+    log("========================================")
+    log("OKX DEMO READ-ONLY PREFLIGHT")
+    log("模拟盘只读预检程序")
+    log("========================================")
+
+    log("交易模式：模拟盘")
+    log("下单功能：永久关闭")
+    log("撤单功能：永久关闭")
+    log("账户设置修改：永久关闭")
+    log("K线周期：" + BAR)
+    log("交易品种：" + ", ".join(SYMBOLS))
+
+    log("\n========== RISK PARAMETERS ==========")
+    log("参考权益：" + str(REFERENCE_EQUITY) + " USDT")
+    log("单笔计划风险：" + str(RISK_FRACTION * 100) + "%")
+    log(
+        "计划风险金额："
+        + str(REFERENCE_EQUITY * RISK_FRACTION)
+        + " USDT"
+    )
+    log("最大名义仓位上限：" + str(MAX_NOTIONAL_USDT) + " USDT")
+    log("最大同时持仓数：" + str(MAX_POSITIONS))
+    log("注意：以上仅为配置参数，不代表实际风险保证。")
+
+    if not API_KEY or not API_SECRET or not API_PASSPHRASE:
+        fail("GitHub Actions Secrets 不完整。")
+
+    check_market()
+    check_account_config()
+    check_balance()
+    check_leverage()
+
+    log("\n========================================")
+    log("[OK] Read-only preflight passed")
+    log("模拟盘只读预检全部通过。")
+    log("当前程序没有发送任何交易订单。")
+    log("========================================")
+
+
 if __name__ == "__main__":
     main()
