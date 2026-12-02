@@ -1,0 +1,40 @@
+name: BTC ETH Five-Year Backtest
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy requests
+
+      - name: Run historical backtest
+        run: |
+          python -u backtest.py
+
+      - name: Upload backtest reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: BTC-ETH-5-Year-Backtest
+          path: |
+            backtest_report.json
+            backtest_trades.csv
+          if-no-files-found: error
+          retention-days: 30
