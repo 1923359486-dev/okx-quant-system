@@ -104,8 +104,9 @@ def http_request(method, path, params=None, private=False):
     url = BASE_URL + path
 
     headers = {
-        "Accept": "application/json",
-        "x-simulated-trading": SIMULATED_TRADING,
+    "Accept": "application/json",
+    "User-Agent": "OKX-Demo-Preflight/1.0 (Read-Only)",
+    "x-simulated-trading": SIMULATED_TRADING,
     }
 
     if private:
